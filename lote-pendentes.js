@@ -19,7 +19,52 @@
   /* Itens cujo valor muda todo mês: nunca entram no lote */
   var VARIAVEIS = ["aluguel ap", "prestacao corolla", "cemig"];
 
+  /* Itens já lançados que o usuário tirou da lista (salvos neste aparelho).
+     Reincluir = apagar a marca. */
+  var LS_IGN = "mls_ignorados_pend";
+
   var marcados = {};
+
+  function ignorados() {
+    try {
+      var j = JSON.parse(localStorage.getItem(LS_IGN) || "{}");
+      return j && typeof j === "object" ? j : {};
+    } catch (e) { return {}; }
+  }
+
+  function gravarIgnorados(obj) {
+    try { localStorage.setItem(LS_IGN, JSON.stringify(obj)); } catch (e) {}
+  }
+
+  function chaveIgn(nome, mes) {
+    return norm_(nome) + "|" + (mes || "");
+  }
+
+  function estaIgnorado(nome, mes) {
+    return !!ignorados()[chaveIgn(nome, mes)];
+  }
+
+  function ignorar(nome, mes) {
+    var m = ignorados();
+    m[chaveIgn(nome, mes)] = { nome: nome, mes: mes, quando: new Date().toISOString() };
+    gravarIgnorados(m);
+  }
+
+  function reincluir(nome, mes) {
+    var m = ignorados();
+    delete m[chaveIgn(nome, mes)];
+    gravarIgnorados(m);
+  }
+
+  /* mesma família de nome: "shopee" casa com "Shopee natal" */
+  function mesmaFamilia(a, b) {
+    var x = norm_(a), y = norm_(b);
+    if (!x || !y) return false;
+    if (x === y) return true;
+    var menor = x.length <= y.length ? x : y;
+    var maior = x.length <= y.length ? y : x;
+    return menor.length >= 4 && maior.indexOf(menor) === 0;
+  }
 
   /* ------------------------------------------------------------------ */
   /* utilidades                                                          */
@@ -148,17 +193,51 @@
       .catch(function () { lendo = false; return null; });
   }
 
-  /* último lançamento de um item, por descrição normalizada */
-  function ultimoDe(nome) {
+  /* Lançamentos que pertencem ao item.
+     Primeiro tenta o nome exato; se não houver nenhum, aceita a mesma família
+     ("Shopee" reconhece "Shopee natal") — é o caso de quem renomeia ao lançar. */
+  function lancamentosDoItem(nome) {
     var lista = cache.lancamentos || [];
-    var alvo = norm_(nome);
+    var exatos = [];
+    for (var i = 0; i < lista.length; i++) {
+      if (norm_(lista[i].descricao) === norm_(nome)) exatos.push(lista[i]);
+    }
+    if (exatos.length) return exatos;
+    var familia = [];
+    for (var j = 0; j < lista.length; j++) {
+      if (mesmaFamilia(lista[j].descricao, nome)) familia.push(lista[j]);
+    }
+    return familia;
+  }
+
+  /* último lançamento de um item */
+  function ultimoDe(nome) {
+    var lista = lancamentosDoItem(nome);
     var achado = null;
     for (var i = 0; i < lista.length; i++) {
-      var l = lista[i];
-      if (norm_(l.descricao) !== alvo) continue;
-      if (!achado || String(l.data || "") > String(achado.data || "")) achado = l;
+      if (!achado || String(lista[i].data || "") > String(achado.data || "")) achado = lista[i];
     }
     return achado;
+  }
+
+  /* O item já apareceu no mês?
+
+     Casa pelo NOME: exato primeiro; na mesma família depois ("Shopee"
+     reconhece "Shopee natal", que é o caso de quem renomeia ao lançar).
+
+     NÃO se casa por valor. Testado: "Condominio" pendente e "Vaga condominio"
+     já lançada, ambas R$ 150 — casar por valor esconderia um item que não foi
+     lançado. Falso positivo aqui é pior que item sobrando na lista. */
+  function jaLancadoNoMes(nome, mes, valorEsperado) {
+    if (!mes) return false;
+    var doItem = lancamentosDoItem(nome);
+    for (var i = 0; i < doItem.length; i++) {
+      var l = doItem[i];
+      if (!l || !l.mes) continue;
+      if (String(l.mes).slice(0, 7) !== String(mes).slice(0, 7)) continue;
+      return true;
+    }
+    return false;
   }
 
   function classifDe(nome) {
@@ -422,9 +501,184 @@
       });
   }
 
+  /* Um item sai da lista quando: já foi lançado neste mês, ou o usuário
+     mandou tirar. Dos dois jeitos ele vira uma linha recolhida, que pode ser
+     reaberta — nada desaparece sem explicação. */
+  function porQueSair(nome, mes) {
+    if (estaIgnorado(nome, mes)) return "oculto";
+    var valor = perfil(nome, "").valor;
+    if (jaLancadoNoMes(nome, mes, valor)) return "lancado";
+    return "";
+  }
+
+  function contarOcultos() {
+    return document.querySelectorAll('tr[data-fora="1"]').length;
+  }
+
+  function atualizarRodape(lista) {
+    var alvo = el("addon-ocultos");
+    if (!alvo) return;
+    var n = contarOcultos();
+    if (!n) { alvo.style.display = "none"; return; }
+    alvo.style.display = "block";
+    alvo.innerHTML = '<span class="muted-txt" style="font-size:.78rem">' + n +
+      ' item(ns) fora da lista · <a href="#" id="addon-mostrar-todos" style="color:#93c5fd">mostrar todos</a></span>';
+    var link = el("addon-mostrar-todos");
+    if (link) {
+      link.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        document.querySelectorAll('tr[data-fora="1"]').forEach(function (tr) {
+          tr.style.opacity = "0.85";
+          tr.dataset.forcado = "1";
+          tr.style.display = "";
+        });
+        /* reavalia cada linha forçada para remontar os controles */
+        document.querySelectorAll('tr[data-forcado="1"]').forEach(function (tr) {
+          if (tr.dataset.restaurado === "1") return;
+          tr.dataset.restaurado = "1";
+          var b = tr.querySelector(".btn-lancar-pend");
+          if (b && b.dataset.addonBtn !== "1") montarControles(tr, b);
+        });
+        alvo.style.display = "none";
+      });
+    }
+  }
+
   /* ------------------------------------------------------------------ */
   /* 3) acoplar ao card que o app renderiza                               */
   /* ------------------------------------------------------------------ */
+
+  /* monta o "lançar" (preenchido) e o "excluir" de uma linha */
+  function montarControles(tr, botao, nomeParam, tipoParam) {
+    if (!botao || botao.dataset.addonBtn === "1") return;
+    var nome = nomeParam || botao.getAttribute("data-nome");
+    var tipo = tipoParam || botao.getAttribute("data-tipo");
+    var td = botao.parentNode;
+
+    var novo = botao.cloneNode(true);
+    novo.dataset.addonBtn = "1";
+    botao.parentNode.replaceChild(novo, botao);
+    novo.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      var aba = document.querySelector('[data-fin-tab="lancamento"]');
+      if (aba) aba.click();
+      preencher(nome, tipo, mesRefAtual());
+      var campo = el("l-valor");
+      if (campo) campo.focus();
+    });
+
+    /* botão de excluir da lista */
+    if (!td.querySelector(".addon-excluir")) {
+      var x = document.createElement("button");
+      x.className = "btn-s addon-excluir";
+      x.type = "button";
+      x.title = "Tirar este item da lista de pendentes";
+      x.setAttribute("aria-label", "Excluir " + nome + " da lista");
+      x.style.cssText = "padding:5px 9px;font-size:.75rem;margin-left:6px;color:#fca5a5;border-color:#7f1d1d";
+      x.textContent = "×";
+      x.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        excluirDaLista(tr, nome);
+      });
+      td.appendChild(x);
+    }
+  }
+
+  /* ------------------------ excluir da lista ------------------------ */
+
+  var ultimaAcao = null;
+
+  function excluirDaLista(tr, nome) {
+    var mes = mesRefAtual();
+    var jaEstava = tr.dataset.motivo === "lancado";
+    ignorar(nome, mes);
+    tr.dataset.fora = "1";
+    tr.dataset.motivo = "oculto";
+    tr.style.display = "none";
+    atualizarRodape();
+
+    ultimaAcao = { nome: nome, mes: mes };
+    avisoRodape('"' + nome + '" saiu da lista de ' + mesLabelCurto(mes) + ".", true);
+  }
+
+  function mesLabelCurto(mes) {
+    if (!mes) return "pendentes";
+    var m = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
+    var p = String(mes).split("-");
+    return (m[+p[1] - 1] || p[1]) + "/" + p[0];
+  }
+
+  /* faixa fina no fim do card com "desfazer" */
+  function avisoRodape(txt, comDesfazer) {
+    var box = el("addon-rodape");
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "addon-rodape";
+      var barra = el("addon-barra");
+      if (barra && barra.parentNode) barra.parentNode.insertBefore(box, barra);
+      else return;
+    }
+    box.style.cssText = "margin-top:10px;padding:9px 12px;border-radius:9px;font-size:.8rem;" +
+      "background:#0b1220;border:1px solid #1f2a3a;color:#cbd5e1;display:flex;gap:10px;align-items:center;flex-wrap:wrap";
+    box.innerHTML = "<span>" + esc(txt) + "</span>" +
+      (comDesfazer ? '<a href="#" id="addon-desfazer" style="color:#93c5fd">desfazer</a>' : "");
+    box.style.display = "flex";
+    var link = el("addon-desfazer");
+    if (link) {
+      link.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        if (!ultimaAcao) return;
+        reincluir(ultimaAcao.nome, ultimaAcao.mes);
+        box.style.display = "none";
+        ultimaAcao = null;
+        recarregarLista();
+      });
+    }
+    clearTimeout(avisoRodape._t);
+    avisoRodape._t = setTimeout(function () {
+      var b = el("addon-rodape");
+      if (b && !ultimaAcao) b.style.display = "none";
+    }, 12000);
+  }
+
+  /* refaz o card inteiro depois de mexer na lista */
+  function recarregarLista() {
+    var tabela = document.querySelector("table.tbl[data-addon]") ||
+                 document.querySelector("table.tbl");
+    if (!tabela) return;
+    tabela.dataset.addon = "";
+    var thead = tabela.tHead && tabela.tHead.rows[0];
+    if (thead) thead.dataset.addonHead = "";
+    var tb = tabela.tBodies[0];
+    if (tb) {
+      for (var i = 0; i < tb.rows.length; i++) {
+        var tr = tb.rows[i];
+        tr.dataset.addon = "";
+        tr.dataset.fora = "";
+        tr.dataset.motivo = "";
+        tr.dataset.forcado = "";
+        tr.dataset.restaurado = "";
+        tr.style.display = "";
+        tr.style.opacity = "";
+        /* tira as colunas que o add-on criou */
+        var chk = tr.querySelector("td .addon-chk");
+        if (chk && chk.closest("td")) chk.closest("td").remove();
+        var va = tr.querySelector(".addon-valor");
+        if (va) va.remove();
+        var xb = tr.querySelector(".addon-excluir");
+        if (xb) xb.remove();
+        var lb = tr.querySelector(".btn-lancar-pend");
+        if (lb) lb.dataset.addonBtn = "";
+      }
+    }
+    /* recria os cabeçalhos extras */
+    if (thead) {
+      while (thead.cells.length > 3) thead.removeChild(thead.cells[1]);
+    }
+    acoplar();
+  }
 
   function acoplar() {
     /* a tabela do card de pendentes tem botões .btn-lancar-pend */
@@ -489,20 +743,15 @@
       var tdAcao = tr.cells[tr.cells.length - 1];
       tr.insertBefore(tdValor, tdAcao);
 
-      /* o clique no "lançar" passa a preencher tudo */
-      (function (nomeItem, tipoItem, botaoEl) {
-        var novo = botaoEl.cloneNode(true);
-        botaoEl.parentNode.replaceChild(novo, botaoEl);
-        novo.addEventListener("click", function (ev) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          var aba = document.querySelector('[data-fin-tab="lancamento"]');
-          if (aba) aba.click();
-          preencher(nomeItem, tipoItem, mesRefAtual());
-          var campo = el("l-valor");
-          if (campo) campo.focus();
-        });
-      })(nome, tipo, botao);
+      montarControles(tr, botao, nome, tipo);
+
+      /* já lançado neste mês ou ocultado pelo usuário? sai da lista */
+      var motivo = porQueSair(nome, mesRefAtual());
+      if (motivo) {
+        tr.dataset.fora = "1";
+        tr.dataset.motivo = motivo;
+        tr.style.display = "none";
+      }
 
       tr.dataset.addon = "ok";
     }
@@ -540,8 +789,17 @@
         "Os cards de total somam apenas o que está lançado.";
     }
 
+    if (!el("addon-ocultos")) {
+      var oc = document.createElement("div");
+      oc.id = "addon-ocultos";
+      oc.style.cssText = "display:none;margin-top:10px";
+      var ref = el("addon-barra") || el("addon-erro");
+      if (ref && ref.parentNode) ref.parentNode.insertBefore(oc, ref);
+    }
+
     tabela.dataset.addon = "ok";
     preencherValores();
+    atualizarRodape();
   }
 
   /* busca os lançamentos e mostra o valor de cada linha */
@@ -584,7 +842,33 @@
         var p = perfil(b.getAttribute("data-nome"), "");
         td.innerHTML = p.valor ? esc(moeda(p.valor)) : '<span class="muted-txt">sem histórico</span>';
       });
+      /* agora que o histórico chegou, reavalia quem deve sair da lista */
+      reavaliarFora();
     });
+  }
+
+  /* Reavalia todas as linhas com o histórico já em memória.
+     O card é desenhado antes da API responder; sem esta segunda passada,
+     um item já lançado continuaria aparecendo. */
+  function reavaliarFora() {
+    var mes = mesRefAtual();
+    document.querySelectorAll("tbody tr[data-addon]").forEach(function (tr) {
+      if (tr.dataset.forcado === "1") return;      /* o usuário pediu para ver */
+      var b = tr.querySelector(".btn-lancar-pend");
+      if (!b) return;
+      var nome = b.getAttribute("data-nome");
+      var motivo = porQueSair(nome, mes);
+      if (motivo) {
+        tr.dataset.fora = "1";
+        tr.dataset.motivo = motivo;
+        tr.style.display = "none";
+      } else if (tr.dataset.fora === "1") {
+        tr.dataset.fora = "";
+        tr.dataset.motivo = "";
+        tr.style.display = "";
+      }
+    });
+    atualizarRodape();
   }
 
   function aplicarEstado() {
