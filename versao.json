@@ -1,6 +1,6 @@
 {
-  "versao": "6.2.0",
-  "recurso": "preenchimento completo no card de pendentes + lancamento em lote",
+  "versao": "6.3.0",
+  "recurso": "excluir item da lista de pendentes + reconhece lancamento com nome alterado",
   "data": "2026-12-07",
   "nota": "gatilho de rebuild do Pages"
 }
